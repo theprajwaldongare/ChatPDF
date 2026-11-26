@@ -7,6 +7,7 @@ import tempfile
 from openai import OpenAI
 from pydantic import BaseModel
 from dotenv import load_dotenv
+from fastembed import TextEmbedding
 from qdrant_client import QdrantClient
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -17,6 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi import FastAPI, File, UploadFile,Form
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+from fastembed.common.model_description import PoolingType, ModelSource
 from langchain_community.embeddings.fastembed import FastEmbedEmbeddings
 
 load_dotenv()
@@ -30,8 +32,20 @@ app.add_middleware(
     allow_headers=["*"],  
 )
 
+TextEmbedding.add_custom_model(
+    model="custom/all-MiniLM-L6-v2-int8",
+    pooling=PoolingType.MEAN,
+    normalization=True,
+    sources=ModelSource(hf="Xenova/all-MiniLM-L6-v2"),
+    dim=384,
+    model_file="onnx/model_int8.onnx",
+)
+
 print("Loading embedding model into memory...")
-embeddings = FastEmbedEmbeddings(model_name="sentence-transformers/all-MiniLM-L6-v2")
+embeddings = FastEmbedEmbeddings(
+    model_name="custom/all-MiniLM-L6-v2-int8",
+    threads=1
+)
 print("Model loaded successfully!")
 
 client = OpenAI(
