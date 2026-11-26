@@ -1,4 +1,5 @@
 import os
+import uuid
 import json
 import shutil
 import asyncio
@@ -7,19 +8,14 @@ import tempfile
 from openai import OpenAI
 from pydantic import BaseModel
 from dotenv import load_dotenv
-from fastembed import TextEmbedding
-from qdrant_client import QdrantClient
+from qdrant_client import QdrantClient, models
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from qdrant_client.http import models as rest
-from langchain_qdrant import QdrantVectorStore
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi import FastAPI, File, UploadFile,Form
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from fastembed.common.model_description import PoolingType, ModelSource
-from langchain_community.embeddings.fastembed import FastEmbedEmbeddings
 
 load_dotenv()
 
@@ -32,21 +28,13 @@ app.add_middleware(
     allow_headers=["*"],  
 )
 
-TextEmbedding.add_custom_model(
-    model="custom/all-MiniLM-L6-v2-int8",
-    pooling=PoolingType.MEAN,
-    normalization=True,
-    sources=ModelSource(hf="Xenova/all-MiniLM-L6-v2"),
-    dim=384,
-    model_file="onnx/model_int8.onnx",
+
+q_client = QdrantClient(
+    url=os.getenv("QDRANT_URL"),
+    api_key=os.getenv("QDRANT_API_KEY"),
+    cloud_inference=True, 
 )
 
-print("Loading embedding model into memory...")
-embeddings = FastEmbedEmbeddings(
-    model_name="custom/all-MiniLM-L6-v2-int8",
-    threads=1
-)
-print("Model loaded successfully!")
 
 client = OpenAI(
     api_key=os.getenv("GEMINI_API_KEY"),
@@ -103,26 +91,29 @@ async def catch_file(
             yield json.dumps({"status": "Making embeddings..."}) + "\n"
             await asyncio.sleep(0.1)
 
-            # embeddings = FastEmbedEmbeddings(model_name="sentence-transformers/all-MiniLM-L6-v2")
 
-            vectorStore = QdrantVectorStore.from_documents(
-                documents=chunks,
-                embedding=embeddings,
+            q_client.upsert(
                 collection_name="chatpdf",
-                url=os.getenv("QDRANT_URL"),
-                api_key=os.getenv("QDRANT_API_KEY"),
-                timeout=60
-            )
-
-            q_client = QdrantClient(
-                url=os.getenv("QDRANT_URL"),
-                api_key=os.getenv("QDRANT_API_KEY")
+                points=[
+                    models.PointStruct(
+                        id=str(uuid.uuid4()),
+                        vector=models.Document(
+                            text=chunk.page_content,
+                            model="sentence-transformers/all-minilm-l6-v2",
+                        ),
+                        payload={
+                            "page_content": chunk.page_content,
+                            "metadata": chunk.metadata,
+                        },
+                    )
+                    for chunk in chunks
+                ],
             )
 
             q_client.create_payload_index(
                 collection_name="chatpdf",
                 field_name="metadata.conversation_id",
-                field_schema=rest.PayloadSchemaType.KEYWORD,
+                field_schema=models.PayloadSchemaType.KEYWORD,
             )
 
 
@@ -149,29 +140,29 @@ async def chatWithPdf(request: ChatRequest):
 
         question = request.question.strip()
 
-        # embeddings = FastEmbedEmbeddings(model_name="sentence-transformers/all-MiniLM-L6-v2")
-
-        vector_db = QdrantVectorStore.from_existing_collection(
-            embedding=embeddings,
-            collection_name="chatpdf",
-            url=os.getenv("QDRANT_URL"),
-            api_key=os.getenv("QDRANT_API_KEY")
-        )
-
         
-        # searchResult = vector_db.similarity_search(query=question)
-        searchResult = vector_db.similarity_search(
-            query=question,
-            filter=rest.Filter(
+        searchResult = q_client.query_points(
+            collection_name="chatpdf",
+            query=models.Document(
+                text=question,
+                model="sentence-transformers/all-minilm-l6-v2",
+            ),
+            query_filter=models.Filter(
                 must=[
-                    rest.FieldCondition(
+                    models.FieldCondition(
                         key="metadata.conversation_id",
-                        match=rest.MatchValue(value=request.conversation_id),
+                        match=models.MatchValue(value=request.conversation_id),
                     )
                 ]
-            )
-        )
-        context = "\n\n\n".join([f"Page Content: {result.page_content}\nPage Number: {result.metadata['page_label']}\nFile Location: {result.metadata['source']}" for result in searchResult])
+            ),
+            with_payload=True,
+            limit=4,
+        ).points
+
+        context = "\n\n\n".join([
+            f"Page Content: {result.payload['page_content']}\nPage Number: {result.payload['metadata'].get('page_label', 'N/A')}\nFile Location: {result.payload['metadata'].get('source', 'N/A')}"
+            for result in searchResult
+        ])    
 
 
         SYSTEM_PROMPT = f"""
