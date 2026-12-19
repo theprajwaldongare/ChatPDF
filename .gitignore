@@ -23,3 +23,6 @@ dist-ssr
 .env
 old.txt
 __pycache__
+
+*changes.notes
+*cyberSecurity.pdf
